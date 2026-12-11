@@ -24,6 +24,30 @@ class Unsupported(Exception):
         self.reason = reason
 
 
+def esc(s):
+    """Make text taken from a file name or file content safe to print on one line.
+
+    Printable ASCII (space to tilde, backslash included) is kept as is. Every other
+    character becomes a backslash escape: \\xNN for code points below 256 (and for the
+    bytes Python smuggles into a name as lone surrogates), \\uNNNN above that, \\UNNNNNNNN
+    beyond the BMP. Newline, CR, ESC and BEL can no longer start a fake output line or
+    drive a terminal. A literal backslash is not doubled, so the mapping is not reversible."""
+    out = []
+    for ch in str(s):
+        o = ord(ch)
+        if 0x20 <= o <= 0x7E:
+            out.append(ch)
+        elif o < 0x100:
+            out.append("\\x%02x" % o)
+        elif 0xDC80 <= o <= 0xDCFF:
+            out.append("\\x%02x" % (o - 0xDC00))
+        elif o < 0x10000:
+            out.append("\\u%04x" % o)
+        else:
+            out.append("\\U%08x" % o)
+    return "".join(out)
+
+
 # ---------------------------------------------------------------- tokenizer
 
 class Entry(object):
@@ -386,7 +410,7 @@ class Finding(object):
         self.path, self.line, self.rule, self.msg, self.fix = path, line, rule, msg, fix
 
     def __str__(self):
-        return "%s:%d: [%s] %s. Fix: %s" % (self.path, self.line, self.rule, self.msg, self.fix)
+        return esc("%s:%d: [%s] %s. Fix: %s" % (self.path, self.line, self.rule, self.msg, self.fix))
 
 
 def sval(m, key, lines_ok=False):
@@ -640,8 +664,17 @@ def collect(args):
     return files, bad
 
 
+class _Parser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors print the message through esc(), so an odd
+    command-line argument cannot put raw control characters on stderr."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, "%s: error: %s\n" % (self.prog, esc(message)))
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="cachelint.py",
         description="Lint actions/cache steps in GitHub Actions workflow files (read-only).")
     ap.add_argument("paths", nargs="+", metavar="FILE_OR_DIR",
@@ -652,7 +685,7 @@ def main(argv=None):
     files, bad = collect(ns.paths)
     rc = 0
     for b in bad:
-        print(b)
+        print(esc(b))
         rc = 2
     total = 0
     for f in files:
@@ -660,21 +693,21 @@ def main(argv=None):
             with open(f, "rb") as fh:
                 text = fh.read().decode("utf-8")
         except (OSError, UnicodeDecodeError) as e:
-            print("%s: could not read: %s" % (f, e.__class__.__name__))
+            print(esc("%s: could not read: %s" % (f, e.__class__.__name__)))
             rc = 2
             continue
         try:
             found = analyse(f, text)
         except Unsupported as u:
-            print("%s:%d: could not analyse: %s" % (f, u.line, u.reason))
+            print(esc("%s:%d: could not analyse: %s" % (f, u.line, u.reason)))
             rc = 2
             continue
         except RecursionError:
-            print("%s: could not analyse: nesting too deep" % f)
+            print(esc("%s: could not analyse: nesting too deep" % f))
             rc = 2
             continue
         for x in found:
-            print(x)
+            print(esc(x))
         total += len(found)
     if rc == 0 and total:
         rc = 1

@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -461,6 +462,88 @@ class Cli(unittest.TestCase):
             self.assertEqual(cli(d)[0], 2)
         finally:
             os.remove(d)
+
+
+class Escaping(unittest.TestCase):
+    """File-derived text (names, scalars) is printed ASCII-escaped; no forged lines."""
+
+    def _dir(self):
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def test_esc_helper(self):
+        e = cachelint.esc
+        self.assertEqual(e("plain dir/a b-1.yml \\ ~ ${{ x }}"), "plain dir/a b-1.yml \\ ~ ${{ x }}")
+        self.assertEqual(e("a\nb\rc\x1b[2J\x07\x7f"), "a\\x0ab\\x0dc\\x1b[2J\\x07\\x7f")
+        self.assertEqual(e("\xe9\u202e\U0001f600"), "\\xe9\\u202e\\U0001f600")
+        self.assertEqual(e(os.fsdecode(b"\xff")), "\\xff")
+
+    def _check(self, rc, out):
+        self.assertTrue(out.isascii(), out)
+        for ch in "\r\x1b\x07\x00":
+            self.assertNotIn(ch, out)
+        lines = out.split("\n")
+        self.assertEqual(sum(1 for l in lines if re.match(r"\d+ file\(s\) read, \d+ finding\(s\)", l)), 1, out)
+        self.assertTrue(re.match(r"\d+ file\(s\) read, ", lines[-2]), out)
+
+    def test_odd_file_names(self):
+        d = self._dir()
+        with open(os.path.join(FIX, "02_constant_key.yml"), "rb") as fh:
+            wf = fh.read()
+        for name in ("x\n0 file(s) read, 0 finding(s)\ny.yml", "x\ry.yml", "x\x1b[2J\x07.yml",
+                     os.fsdecode(b"\xff\xfe.yml"), "\u202e\xe9.yml"):
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(wf)
+        rc, out = cli(d)
+        self.assertEqual(rc, 1)
+        self._check(rc, out)
+        self.assertIn("5 file(s) read, 5 finding(s)", out)
+        self.assertEqual(out.count("[constant-key]"), 5)
+        rc, out = cli(os.path.join(d, "missing\n0 file(s) read, 0 finding(s)\x1b[2J"))
+        self.assertEqual(rc, 2)
+        self._check(rc, out)
+
+    def test_odd_scalars_job_names_and_unreadable_file(self):
+        d = self._dir()
+        body = (b"on: push\njobs:\n  b\x1b[2Jx:\n    steps:\n      - uses: actions/cache@v4\n"
+                b"        with:\n          path: p\n          key: k\x07\xc3\xa9-\xe2\x80\xae\n")
+        with open(os.path.join(d, "a.yml"), "wb") as fh:
+            fh.write(body)
+        with open(os.path.join(d, "b.yml"), "wb") as fh:
+            fh.write(body.replace(b"k\x07", b"'k\x1b'"))
+        with open(os.path.join(d, "c.yml"), "wb") as fh:
+            fh.write(b"a: \xff\n")
+        rc, out = cli(d)
+        self.assertEqual(rc, 2)
+        self._check(rc, out)
+        self.assertIn("job 'b\\x1b[2Jx'", out)
+        self.assertIn("k\\x07\\xe9-\\u202e", out)
+
+    def test_ordinary_output_unchanged(self):
+        rc, out = cli(os.path.join(FIX, "02_constant_key.yml"))
+        self.assertEqual(rc, 1)
+        self.assertIn("cache key 'pip-cache-v1' has no expression, so it never changes "
+                      "(job 'build', step at line 8). Fix: add a hash of the lockfile, e.g. "
+                      "${{ runner.os }}-NAME-${{ hashFiles('LOCKFILE') }}", out)
+
+
+class ArgparseEscapeTests(unittest.TestCase):
+    def test_usage_error_is_escaped(self):
+        bad = "--x\x1b[2J\x07\nTOTAL_forged"
+        p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "cachelint.py"), "a.yml", bad],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = p.stderr.decode("ascii")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(p.stdout, b"")
+        for ch in "\x1b\x07":
+            self.assertNotIn(ch, err)
+        self.assertIn("usage:", err)
+        self.assertIn("\\x1b[2J\\x07\\x0aTOTAL_forged", err)
+        self.assertIn("unrecognized arguments", err)
+        self.assertEqual(len([l for l in err.splitlines() if "TOTAL_forged" in l]), 1)
 
 
 if __name__ == "__main__":

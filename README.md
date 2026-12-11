@@ -19,6 +19,8 @@ Output, one line per finding:
 
     FILE:LINE: [rule] what is wrong (job, step line). Fix: what to do
 
+Text taken from the files you scan is printed escaped so that a crafted name cannot fake an output line or drive a terminal: Control characters and non-ASCII characters in file names, job names, cache keys, paths and reader messages are shown as `\xNN` (`\uNNNN` and `\UNNNNNNNN` for higher code points); printable ASCII, including the backslash, is unchanged. Ordinary names print exactly as before; the escape is not reversible (a literal backslash is not doubled). Command-line usage errors that quote an argument go through the same escape.
+
 ## Findings
 
 Checked for steps that use `actions/cache`, `actions/cache/restore` or `actions/cache/save`
