@@ -1,0 +1,26 @@
+# quoted values, comments, block scalars, shell text with & and *
+name: "sample"
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Cache: tool"   # a colon in a name
+        uses: "actions/cache@v4"
+        with:
+          path: |
+            .cache/tool
+            !.cache/tool/tmp
+          key: ${{ runner.os }}-tool-${{ hashFiles('**/tool.lock', 'extra/*.lock') }}
+          restore-keys: >-
+            ${{ runner.os }}-tool-
+      - run: |
+          make all && ls *.txt   # shell text, not YAML
+          echo "& *x"
+      - uses: actions/cache/save@v4
+        with:
+          path: build/out
+          key: ${{ runner.os }}-out-${{ hashFiles('build/*.cfg') }}
+          restore-keys: "${{ runner.os }}-out-"
