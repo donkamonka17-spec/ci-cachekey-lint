@@ -108,7 +108,7 @@ refused only where an alias could matter (a cache step's `key`, `restore-keys` o
 
 ## Validation status
 
-The tests are hand-written synthetic workflows (61 tests). Real files were only a small
+The tests are hand-written synthetic workflows (78 tests). Real files were only a small
 anecdote: two earlier real workflow sets with no actions/cache usage, and 7 public workflow
 files fetched once (kept outside this repo). On those 7, 4 had no cache step, 1 was refused
 (steps shared by aliases), and the 2 with cache steps were read: 5 findings in one file
