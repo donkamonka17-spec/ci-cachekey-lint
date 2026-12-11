@@ -584,5 +584,56 @@ class ExplicitKey(unittest.TestCase):
                          ["constant-key"])
 
 
+class QuoteEscapes(unittest.TestCase):
+    def rules(self, txt):
+        return [f.rule for f in cachelint.analyse("x", txt)]
+
+    def test_single_quoted_doubled_quote_hides_hashfiles_in_literal(self):
+        sq = wf(raw=["key: 'a-${{ format(''hashFiles(x)'') }}'", "path: p"])
+        dq = wf(raw=['key: "a-${{ format(\'hashFiles(x)\') }}"', "path: p"])
+        self.assertEqual(self.rules(sq), ["key-no-hashfiles"])
+        self.assertEqual(self.rules(dq), ["key-no-hashfiles"])
+
+    def test_single_quoted_real_hashfiles_still_counts(self):
+        self.assertEqual(self.rules(wf(raw=["key: 'a-${{ hashFiles(''l'') }}'", "path: p"])), [])
+
+    def test_ordinary_single_quoted_keys_unchanged(self):
+        self.assertEqual(self.rules(wf(raw=["key: 'a-${{ hashFiles(\"l\") }}'", "path: p"])), [])
+        self.assertEqual(self.rules(wf(raw=["key: 'fixed'", "path: p"])), ["constant-key"])
+        fs = cachelint.analyse("x", wf(raw=["key: 'fixed-key'", "path: p"]))
+        self.assertIn("'fixed-key'", fs[0].msg)
+
+    def test_single_quoted_value_is_decoded_in_message(self):
+        fs = cachelint.analyse("x", wf(raw=["key: 'it''s'", "path: p"]))
+        self.assertIn("'it's'", fs[0].msg)
+
+    def test_double_quoted_backslash_escapes_are_decoded(self):
+        fs = cachelint.analyse("x", wf(raw=['key: "say \\"hi\\" \\\\ x"', "path: p"]))
+        self.assertIn('say "hi" \\ x', fs[0].msg)
+
+    def test_double_quoted_other_escapes_left_alone(self):
+        fs = cachelint.analyse("x", wf(raw=['key: "a\\tb"', "path: p"]))
+        self.assertIn("a\\tb", fs[0].msg)
+
+    def _pair(self, restore_key, save_key):
+        txt = ("jobs:\n  b:\n    steps:\n"
+               "      - uses: actions/cache/restore@v4\n        with:\n          key: %s\n          path: p\n"
+               "      - uses: actions/cache/save@v4\n        with:\n          key: %s\n          path: p\n"
+               % (restore_key, save_key))
+        return [f.rule for f in cachelint.analyse("x", txt) if f.rule == "restore-without-save"]
+
+    def test_restore_save_key_equality_across_quote_styles(self):
+        self.assertEqual(self._pair("'a''b-${{ hashFiles(\"l\") }}'", "\"a'b-${{ hashFiles(\\\"l\\\") }}\""), [])
+        self.assertEqual(self._pair("'a''b'", '"a\'b"'), [])
+        self.assertEqual(self._pair("'a''b'", '"a\'c"'), ["restore-without-save"])
+
+    def test_restore_keys_same_message_in_both_styles(self):
+        def msg(item):
+            txt = wf(raw=["key: ${{ hashFiles('l') }}", "path: p", "restore-keys:", "  - " + item])
+            return [f.msg for f in cachelint.analyse("x", txt)]
+        self.assertEqual(msg("'a''b'"), msg('"a\'b"'))
+        self.assertIn("'a'b'", msg("'a''b'")[0])
+
+
 if __name__ == "__main__":
     unittest.main()

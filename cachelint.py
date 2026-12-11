@@ -278,7 +278,9 @@ def unquote(s, no=0):
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
         if s[0] == '"':
             check_escapes(s[1:-1], no)
-        return s[1:-1]
+            # only \" and \\ are decoded; other escapes stay as written
+            return re.sub(r'\\(["\\])', r"\1", s[1:-1])
+        return s[1:-1].replace("''", "'")
     return s
 
 
