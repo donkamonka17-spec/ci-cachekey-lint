@@ -282,6 +282,14 @@ def unquote(s, no=0):
     return s
 
 
+NOT_KEY_VALUE = "line is not 'key: value'"
+EXPLICIT_KEY = " (explicit '? key' syntax is not supported)"
+
+
+def is_explicit_key(text):
+    return text == "?" or text.startswith("? ")
+
+
 class Parser(object):
     def __init__(self, entries):
         self.e = entries
@@ -366,9 +374,11 @@ class Parser(object):
         out = {}
         while i < self.n and self.e[i].indent == indent and not self.is_dash(self.e[i]):
             ent = self.e[i]
+            if is_explicit_key(ent.text):
+                raise Unsupported(ent.no, NOT_KEY_VALUE + EXPLICIT_KEY)
             m = KEY_RE.match(ent.text)
             if not m:
-                raise Unsupported(ent.no, "line is not 'key: value'")
+                raise Unsupported(ent.no, NOT_KEY_VALUE)
             key = unquote(m.group("k"), ent.no)
             if key in out:
                 raise Unsupported(ent.no, "duplicate key '%s' (GitHub rejects it; a reader may keep either)" % key)
@@ -384,6 +394,8 @@ class Parser(object):
             else:
                 nxt = self.e[i + 1] if i + 1 < self.n else None
                 if nxt is not None and nxt.indent > indent:
+                    if is_explicit_key(nxt.text):
+                        raise Unsupported(nxt.no, NOT_KEY_VALUE + EXPLICIT_KEY)
                     if self.is_dash(nxt) or KEY_RE.match(nxt.text):
                         val, i = self.node(i + 1, nxt.indent)
                     elif nxt.text[0] in "&!":

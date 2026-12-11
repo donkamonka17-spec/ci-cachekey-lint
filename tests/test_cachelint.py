@@ -546,5 +546,43 @@ class ArgparseEscapeTests(unittest.TestCase):
         self.assertEqual(len([l for l in err.splitlines() if "TOTAL_forged" in l]), 1)
 
 
+class ExplicitKey(unittest.TestCase):
+    PLACEMENTS = {
+        "alone": ["? key", ": k"],
+        "first": ["? key", ": k", "path: p"],
+        "after other keys": ["path: p", "key: a", "? key", ": k"],
+        "nested": ["path: p", "key:", "  ? a", "  : b"],
+        "empty key": ["? ", ": k"],
+        "bare question mark": ["?"],
+        "flow mapping key": ["? {a: b}", ": k"],
+        "flow sequence key": ["? [a]"],
+    }
+
+    def test_every_placement_refused_the_same_way(self):
+        for name, raw in self.PLACEMENTS.items():
+            with self.assertRaises(cachelint.Unsupported, msg=name) as cm:
+                cachelint.analyse("x", wf(raw=raw))
+            self.assertIn("line is not 'key: value'", cm.exception.reason, name)
+            self.assertIn("explicit '? key'", cm.exception.reason, name)
+
+    def test_cli_exit_2_not_clean(self):
+        d = os.environ.get("TMPDIR", ".")
+        path = os.path.join(d, "cachelint_qkey.yml")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(wf(raw=["? key", ": k"]))
+        try:
+            p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "cachelint.py"), path],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        finally:
+            os.remove(path)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(b"could not analyse: line is not 'key: value'", p.stdout)
+        self.assertIn(b"some input could not be analysed", p.stdout)
+
+    def test_question_mark_without_space_is_an_ordinary_key(self):
+        self.assertEqual([f.rule for f in cachelint.analyse("x", wf(raw=["?key: x", "key: fixed", "path: p"]))],
+                         ["constant-key"])
+
+
 if __name__ == "__main__":
     unittest.main()
