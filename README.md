@@ -73,6 +73,14 @@ value that looks like an alias (`*name`) is reported as unreadable even when it 
 - Not checked: missing `key`, cache size and eviction, security of cache poisoning across
   branches, action version pinning.
 
+## Validation status
+
+This tool has been validated only on hand-written synthetic workflows (35 tests) and on two
+real workflow sets that contain no actions/cache usage, so zero findings there prove only
+the absence of false positives on those files. False-positive rates on real-world workflows
+are unmeasured. The lowest supported Python version is untested: only local Python 3.14 has
+been used; CI is configured but has not been run.
+
 ## Tests
 
     python3 -I -m unittest discover -s tests -v
