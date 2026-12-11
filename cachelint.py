@@ -40,6 +40,16 @@ def strip_comment(s):
     """Remove a trailing ' #...' comment that is outside quotes."""
     quote = None
     skip = False
+    ind = len(s) - len(s.lstrip(" "))
+    ks = ind  # where the key (or a bare value) starts, after indentation and any '- ' prefixes
+    while True:
+        m = DASH_PREFIX.match(s[ks:])
+        if not m:
+            break
+        ks += m.end()
+        ks += len(s[ks:]) - len(s[ks:].lstrip(" "))
+    vs = ind + value_start(s[ind:])
+    flow = s[vs:vs + 1] in ("[", "{")
     for i, ch in enumerate(s):
         if skip:
             skip = False
@@ -49,8 +59,9 @@ def strip_comment(s):
             elif ch == quote:
                 quote = None
         elif ch in "\"'":
-            # a quote opens a quoted scalar only at the start of a token
-            if i == 0 or s[i - 1] in " \t:[{,-":
+            # a quote opens a quoted scalar only at the start of a key or of a value; inside
+            # a plain scalar it is just a character. Inside [ ] / { } it opens after , : [ {
+            if i == ks or i == vs or (flow and i > vs and s[i - 1] in " \t:[{,"):
                 quote = ch
         elif ch == "#" and (i == 0 or s[i - 1] in " \t"):
             return s[:i]
@@ -114,6 +125,10 @@ def advance(s, i, quote, depth, flow):
 
 
 def tokenize(text):
+    text = text.replace("\r\n", "\n")
+    if "\r" in text:
+        raise Unsupported(text[:text.index("\r")].count("\n") + 1,
+                          "lone CR line ending (old Mac style); convert the file to LF or CRLF")
     lines = text.split("\n")
     for k, ln in enumerate(lines):
         if len(ln) > MAX_LINE:
@@ -207,9 +222,38 @@ class Alias(str):
     """An unquoted value that starts with '*' (an alias, or a glob). Opaque; see hazards()."""
 
 
-def unquote(s):
+ESC_RE = re.compile(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", re.S)
+ESC_SIMPLE = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f",
+              "r": "\r", "e": "\x1b", " ": " ", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+KEYWORDS = re.compile(r"steps|uses|jobs|runs|with|key|path|actions|cache|hashfiles|restore", re.I)
+
+
+def decode_escapes(s):
+    def one(m):
+        g = m.group(1)
+        if g[0] in "xuU" and len(g) > 1:
+            try:
+                return chr(int(g[1:], 16))
+            except (ValueError, OverflowError):
+                return g
+        return ESC_SIMPLE.get(g, g)
+    return ESC_RE.sub(one, s)
+
+
+def check_escapes(s, no):
+    """Refuse a double-quoted text whose backslash escapes spell a keyword (steps, uses,
+    actions/cache, ...) that is not visible in the raw text."""
+    if "\\" in s:
+        dec = decode_escapes(s)
+        if len(KEYWORDS.findall(dec)) > len(KEYWORDS.findall(s)) or ("actions/cache" in dec.lower() and "actions/cache" not in s.lower()):
+            raise Unsupported(no, "escape sequence in a quoted value that spells a keyword (steps, uses, actions/cache, ...)")
+
+
+def unquote(s, no=0):
     s = s.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        if s[0] == '"':
+            check_escapes(s[1:-1], no)
         return s[1:-1]
     return s
 
@@ -280,13 +324,14 @@ class Parser(object):
                 raise Unsupported(no, "flow style (inline { } or [ ]) for '%s'" % key)
             if FLOW_HIDES_STEPS.search(text):
                 raise Unsupported(no, "flow style value that mentions actions/cache, steps or jobs")
+            check_escapes(text, no)
             val, i = self.plain(text, no, i, indent)
             return Flow(val), i
         return self.plain(text, no, i, indent)
 
     def plain(self, text, no, i, indent):
         """A scalar, plus continuation lines indented deeper than its parent."""
-        val = unquote(text)
+        val = unquote(text, no)
         while i < self.n and self.e[i].indent > indent and not self.is_dash(self.e[i]) \
                 and not KEY_RE.match(self.e[i].text):
             val += " " + self.e[i].text
@@ -300,7 +345,9 @@ class Parser(object):
             m = KEY_RE.match(ent.text)
             if not m:
                 raise Unsupported(ent.no, "line is not 'key: value'")
-            key = unquote(m.group("k"))
+            key = unquote(m.group("k"), ent.no)
+            if key in out:
+                raise Unsupported(ent.no, "duplicate key '%s' (GitHub rejects it; a reader may keep either)" % key)
             if key == "<<" and "<<" in out:
                 key = "<<%d" % ent.no
             v = self.strip_anchor((m.group("v") or "").strip(), ent.no)
@@ -359,7 +406,9 @@ def sval(m, key, lines_ok=False):
 
 
 def hash_in_expr(s):
-    return any(re.search(r"hashFiles\(", e, re.I) for e in re.findall(r"\$\{\{.*?\}\}", s, re.S))
+    """hashFiles( outside any '...' string literal inside a ${{ }} expression."""
+    return any(re.search(r"hashFiles\(", re.sub(r"'(?:[^']|'')*'", "''", e), re.I)
+               for e in re.findall(r"\$\{\{.*?\}\}", s, re.S))
 
 
 def join_exprs(s):
@@ -491,6 +540,8 @@ def hazards(tree, anchor_lines):
         if isinstance(node, Flow):
             if kind == "step":
                 raise Unsupported(no, "inline [ ] / { } value used as a step")
+            if kind == "job":
+                raise Unsupported(no, "a job written in flow style ({ } or [ ]); its steps cannot be read")
             return
         if isinstance(node, dict):
             cache = False
@@ -498,6 +549,8 @@ def hazards(tree, anchor_lines):
                 u = node.get("uses")
                 if u and isinstance(u[0], Alias):
                     raise Unsupported(u[1], "alias used as 'uses'")
+                if u and isinstance(u[0], str) and u[0].lstrip().startswith("!"):
+                    raise Unsupported(u[1], "tag (!!...) on 'uses'")
                 cache = bool(u and isinstance(u[0], str) and CACHE_RE.match(u[0].strip()))
                 if cache:
                     lo, hi = span(node, no)

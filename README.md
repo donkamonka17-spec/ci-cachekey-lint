@@ -68,9 +68,13 @@ as clean):
 - `key`, `restore-keys` or `path` given in a form it cannot read: `key` as a list or map, a list of maps; (lists of plain strings are read for `restore-keys` and `path`)
 - any line longer than 10000 characters (guards against quadratic time on long runs of `- `)
 - explicit `? key` syntax (reported as a line that is not `key: value`)
+- lone CR (old Mac) line endings; a duplicate key in one mapping (GitHub rejects it, and a
+  reader could keep either value); a job written in flow style (`b: { ... }`); a tag (`!!str`)
+  on `uses`; a double-quoted scalar whose escapes (`\u0073`, `\x`, `\/`) spell `steps`, `uses`,
+  `actions/cache` or similar words that are not visible in the raw text
 - tabs in indentation, and lines that are not `key: value` or list items where a mapping is expected
 
-Not detected as a problem: tags (`!!str`), a line that starts like a quoted or inline value
+Not detected as a problem: tags anywhere except on `uses` (`!!str` on a `key` or `with` value, an explicit `!!map`), a line that starts like a quoted or inline value
 inside a plain multi-line scalar when it is not right after an empty `key:`, and a few other
 corners of YAML. Those may be misread without a warning; the reader is not a full YAML parser.
 An unquoted value that starts with `*` is read as an alias even when it is a glob; that is
@@ -78,6 +82,12 @@ refused only where an alias could matter (a cache step's `key`, `restore-keys` o
 
 ## What it does not cover
 
+- A quote opens a quoted scalar only at the start of a key or value (or inside `[ ]`/`{ }`);
+  inside a plain scalar it is an ordinary character, as in YAML.
+- `hashFiles(` inside a single-quoted string literal in an expression is not counted; nothing else of
+  the expression language is parsed (a `}}` inside a string literal still ends the expression early).
+- Escapes are checked by comparing keyword counts before and after decoding; unusual spellings
+  (for example a keyword split across a quoted and an unquoted part of one key) are not caught.
 - No expression evaluation. `hashFiles(...)` is recognised by text, but only inside a `${{ }}` expression (case-insensitive); `uses:` is matched case-insensitively like GitHub does; a key built from a
   step output that itself holds a hash is reported as `key-no-hashfiles` (a false positive).
 - It does not check that the hashed file exists, that the key is unique across jobs, or that

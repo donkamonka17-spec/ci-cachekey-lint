@@ -365,6 +365,66 @@ class Reader(unittest.TestCase):
     def test_fixture_anchor_outside_cache(self):
         self.assertEqual(rules("09_anchor_outside_cache.yml"), ["constant-key"])
 
+class Silent(unittest.TestCase):
+    """Silent-pass fixes after the CALL 44 review (synthetic inputs)."""
+
+    BASE = "on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n"
+    CACHE = "      - uses: actions/cache@v4\n        with:\n          key: %s\n          path: p\n"
+
+    def rules(self, txt):
+        return [f.rule for f in cachelint.analyse("x", txt)]
+
+    def refused(self, txt):
+        with self.assertRaises(cachelint.Unsupported) as cm:
+            cachelint.analyse("x", txt)
+        return cm.exception.reason
+
+    def test_lone_cr_refused_crlf_read(self):
+        txt = self.BASE + self.CACHE % "fixed"
+        self.assertIn("lone CR", self.refused(txt.replace("\n", "\r")))
+        self.assertEqual(self.rules(txt.replace("\n", "\r\n")), ["constant-key"])
+
+    def test_quote_inside_plain_scalar_does_not_hide_comment(self):
+        txt = self.BASE + self.CACHE % 'say "hi # hashFiles( in comment'
+        self.assertEqual(self.rules(txt), ["constant-key"])
+        txt = self.BASE + self.CACHE % "a: \"b # ${{ hashFiles('x') }}"
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_quote_at_value_start_still_protects_hash(self):
+        txt = self.BASE + self.CACHE % "\"a # b\" # real comment"
+        self.assertEqual(self.rules(txt), ["constant-key"])
+        self.assertEqual(cachelint.strip_comment('k: "a # b" # c'), 'k: "a # b" ')
+        self.assertEqual(cachelint.strip_comment("k: it's # c"), "k: it's ")
+
+    def test_flow_job_refused(self):
+        self.refused("jobs:\n  b: {runs-on: x, steps: []}\n")
+        self.refused('jobs:\n  b: {"st\\u0065ps": [{"uses": "actions\\/cache@v4"}]}\n')
+
+    def test_escaped_keywords_refused(self):
+        self.refused('jobs:\n  b:\n    "st\\x65ps":\n      - uses: actions/cache@v4\n')
+        self.refused('jobs:\n  b:\n    steps:\n      - uses: "actions\\/cache@v4"\n')
+        self.refused('jobs:\n  b:\n    steps:\n      - "u\\u0073es": actions/cache@v4\n')
+
+    def test_harmless_escapes_read(self):
+        txt = self.BASE + '      - run: "echo \\"hi\\"\\n"\n' + self.CACHE % "fixed"
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_duplicate_keys_refused(self):
+        hf = "${{ hashFiles('a') }}"
+        self.refused(self.BASE + "      - uses: actions/cache@v4\n        with:\n          key: fixed\n          key: %s\n          path: p\n" % hf)
+        self.refused(self.BASE + "      - uses: actions/cache@v4\n        with:\n          key: fixed\n        with:\n          key: %s\n" % hf)
+        self.refused(self.BASE + "      - uses: actions/cache@v4\n        uses: actions/checkout@v4\n        with:\n          key: x\n")
+        self.assertIn("duplicate key", self.refused(self.BASE + "      - uses: a/b@v1\n        uses: c/d@v1\n"))
+
+    def test_hashfiles_in_string_literal_not_counted(self):
+        self.assertEqual(self.rules(self.BASE + self.CACHE % "${{ runner.os }}-${{ 'hashFiles(x)' }}"), ["key-no-hashfiles"])
+        self.assertEqual(self.rules(self.BASE + self.CACHE % "${{ 'it''s hashFiles(' }}"), ["key-no-hashfiles"])
+        self.assertEqual(self.rules(self.BASE + self.CACHE % "${{ hashFiles('a') }}"), [])
+        self.assertEqual(self.rules(self.BASE + self.CACHE % "${{ format('{0}', hashFiles('a', 'b')) }}"), [])
+
+    def test_tag_on_uses_refused(self):
+        self.refused(self.BASE + "      - uses: !!str actions/cache@v4\n        with:\n          key: fixed\n")
+
 
 def cli(*args):
     p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "cachelint.py")] + list(args),
