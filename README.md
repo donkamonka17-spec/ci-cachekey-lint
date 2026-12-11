@@ -35,14 +35,34 @@ Checked for steps that use `actions/cache`, `actions/cache/restore` or `actions/
 Segments are counted by splitting on `-` after replacing each `${{ ... }}` with a
 placeholder, so `${{ runner.os }}-pip-` has two segments and is accepted.
 
-## What it cannot read
+## What it reads, and what it cannot
 
-The reader handles block-style YAML: nested maps, lists, quoted scalars, comments, and
-block scalars (`|`, `>`). It cannot parse, and says so with `could not analyse` (exit 2,
-the whole file, never counted as clean):
+The reader handles block-style YAML: nested maps, lists, comments, and these forms that
+real workflows use:
 
-- anchors and aliases (`&name`, `*name`) and merge keys (`<<:`)
-- flow style for `jobs`, `steps` or `with` (`steps: [{...}]`), and `{...}` list items
+- multi-line plain scalars (a value on the line after its key, or continued on deeper lines),
+  multi-line single- or double-quoted scalars, and block scalars (`|`, `>`, with `-`, `+`,
+  digits), also as list items
+- inline `[ ]` and `{ }` values, also when they span lines (`branches: [ a,` then `b ]`,
+  `matrix: { ... }`, list items like `- {os: a}`). They are read as opaque text and skipped,
+  unless the key is `key`, `restore-keys` or `path` of a cache step (see below)
+- anchors (`&name`) anywhere outside an `actions/cache` step: the marker is dropped and the
+  value is read in place
+- alias values (`*name`) that cannot reach a cache step, for example `runs-on: *r` or
+  `env: *e`; merge keys (`<<:`) only inside a step that is not a cache step
+
+It cannot parse, and says so with `could not analyse` (exit 2, the whole file, never counted
+as clean):
+
+- inline `[ ]` / `{ }` as the value of `steps`, `with` or `jobs`, as a step, as the value of a
+  cache step's `key`, `restore-keys` or `path`, or any inline value that mentions
+  `actions/cache`, `steps:` or `jobs:` (it could hide a cache step); a quote or bracket that
+  never closes
+- an anchor anywhere inside an `actions/cache` step (including on its `with:`)
+- an alias or merge key that could reach a cache step: inside a cache step, as a whole step
+  (`- *name`), as `uses`, as the value of `steps`, `jobs` or `runs`, as a job, a merge key in
+  a step itself, in a job, in `jobs` or at the top level (a workflow that shares steps
+  through aliases, as a large one may, is refused)
 - more than one YAML document in a file (`---` after content)
 - a file with no `jobs` or `steps` key at all (empty, comments only, not a workflow): `could not analyse: no jobs`, never clean
 - `key`, `restore-keys` or `path` given in a form it cannot read: `key` as a list or map, a list of maps; (lists of plain strings are read for `restore-keys` and `path`)
@@ -50,10 +70,11 @@ the whole file, never counted as clean):
 - explicit `? key` syntax (reported as a line that is not `key: value`)
 - tabs in indentation, and lines that are not `key: value` or list items where a mapping is expected
 
-Not detected as a problem: flow style elsewhere (`branches: [main]` is read as plain text and
-ignored), multi-line quoted scalars, and a few other corners of YAML.
-Those may be misread without a warning; the reader is not a full YAML parser. An unquoted
-value that looks like an alias (`*name`) is reported as unreadable even when it is a glob.
+Not detected as a problem: tags (`!!str`), a line that starts like a quoted or inline value
+inside a plain multi-line scalar when it is not right after an empty `key:`, and a few other
+corners of YAML. Those may be misread without a warning; the reader is not a full YAML parser.
+An unquoted value that starts with `*` is read as an alias even when it is a glob; that is
+refused only where an alias could matter (a cache step's `key`, `restore-keys` or `path`).
 
 ## What it does not cover
 
@@ -75,10 +96,12 @@ value that looks like an alias (`*name`) is reported as unreadable even when it 
 
 ## Validation status
 
-This tool has been validated only on hand-written synthetic workflows (35 tests) and on two
-real workflow sets that contain no actions/cache usage, so zero findings there prove only
-the absence of false positives on those files. False-positive rates on real-world workflows
-are unmeasured. The lowest supported Python version is untested: only local Python 3.14 has
+The tests are hand-written synthetic workflows (61 tests). Real files were only a small
+anecdote: two earlier real workflow sets with no actions/cache usage, and 7 public workflow
+files fetched once (kept outside this repo). On those 7, 4 had no cache step, 1 was refused
+(steps shared by aliases), and the 2 with cache steps were read: 5 findings in one file
+before a line-splitting fix and 4 after, none judged real (one unsure), 0 in the other. That
+is not a false-positive rate; false-positive rates on real-world workflows are unmeasured. The lowest supported Python version is untested: only local Python 3.14 has
 been used; CI is configured but has not been run.
 
 ## Tests
@@ -86,5 +109,5 @@ been used; CI is configured but has not been run.
     python3 -I -m unittest discover -s tests -v
 
 The 12 files in `tests/fixtures` are hand-written synthetic workflows (clean, one per
-finding, and three unreadable ones: anchor, flow style, multiple documents). Further cases
-(case, lists, no jobs, hashFiles text, long lines) are built inline in the test file.
+finding, an anchor outside a cache step, and two unreadable ones: flow style, multiple documents). Further cases
+(case, lists, no jobs, hashFiles text, long lines, multi-line scalars, inline values, anchors, aliases) are built inline in the test file.

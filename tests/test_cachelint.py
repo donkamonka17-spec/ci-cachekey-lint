@@ -169,19 +169,201 @@ class Round2(unittest.TestCase):
 
 class Unreadable(unittest.TestCase):
     def test_unsupported(self):
-        for name, word in (("09_anchors.yml", "anchor"), ("10_flow_style.yml", "flow"),
-                           ("11_multi_doc.yml", "documents")):
+        for name, word in (("10_flow_style.yml", "flow"), ("11_multi_doc.yml", "documents")):
             with self.assertRaises(cachelint.Unsupported) as cm:
                 run_file(name)
             self.assertIn(word, cm.exception.reason)
 
     def test_alias_merge_tab(self):
-        for txt in ("a: *x\n", "<<: *x\n", "a:\n\tb: 1\n", "jobs: {x: 1}\n"):
+        for txt in ("a: *x\n", "<<: *x\n", "a:\n\tb: 1\n", "jobs: {x: 1}\n", "jobs:\n  a: *x\n"):
             with self.assertRaises(cachelint.Unsupported, msg=txt):
                 cachelint.analyse("x", txt)
 
     def test_glob_value_is_not_an_alias(self):
         cachelint.analyse("x", "jobs: 1\na: '*.txt'\nb: **/x\n")
+
+
+DQ = '"'
+
+
+def cache_step(*raw, **kw):
+    """A workflow with one cache step; raw lines go under 'with:' at 10 spaces."""
+    pre = kw.get("pre", "")
+    return (pre + "jobs:\n  b:\n    steps:\n      - uses: actions/cache@v4\n        with:\n"
+            + "".join("          %s\n" % l for l in raw))
+
+
+class Reader(unittest.TestCase):
+    """Multi-line scalars, flow values, anchors and aliases (synthetic inputs)."""
+
+    def rules(self, txt):
+        return [f.rule for f in cachelint.analyse("x", txt)]
+
+    def refused(self, txt):
+        with self.assertRaises(cachelint.Unsupported) as cm:
+            cachelint.analyse("x", txt)
+        return cm.exception.reason
+
+    def other_steps(self, step_lines):
+        return ("on: push\njobs:\n  b:\n    runs-on: x\n    steps:\n" + step_lines
+                + "      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path: p\n")
+
+    # (a) multi-line scalars and block scalars
+    def test_plain_value_on_next_line(self):
+        txt = self.other_steps("      - name:\n          a long name\n          that goes on\n        run: echo\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_plain_multiline_run_value(self):
+        txt = self.other_steps("      - run: echo one\n          two three\n        name: z\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_multiline_double_and_single_quoted(self):
+        txt = self.other_steps('      - run: "echo a # not a comment\n          and b \\" c"\n'
+                               "        name: 'it''s\n          two lines'\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_multiline_quoted_key_is_read(self):
+        txt = cache_step("key: %s${{ runner.os }}-a-" % DQ, "  ${{ hashFiles('l') }}" + DQ, "path: p")
+        self.assertEqual(self.rules(txt), [])
+        txt = cache_step("key: %s${{ runner.os }}-a-" % DQ, "  b" + DQ, "path: p")
+        self.assertEqual(self.rules(txt), ["key-no-hashfiles"])
+
+    def test_key_value_on_next_line_is_read(self):
+        self.assertEqual(self.rules(cache_step("key:", "  ${{ hashFiles('l') }}", "path: p")), [])
+        self.assertEqual(self.rules(cache_step("key:", "  fixed", "path: p")), ["constant-key"])
+
+    def test_plain_multiline_key_is_read(self):
+        txt = cache_step("key: ${{ runner.os }}-a-", "  ${{ hashFiles('l') }}", "path: p")
+        self.assertEqual(self.rules(txt), [])
+
+    def test_block_scalars_with_key_like_content(self):
+        txt = self.other_steps("      - run: |\n          a: b\n          - c\n\n          # kept\n          uses: x\n"
+                               "      - name: >-\n          folded\n          text: here\n        run: y\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_block_scalar_key_and_path(self):
+        txt = cache_step("key: >-", "  ${{ runner.os }}-a-", "  ${{ hashFiles('l') }}", "path: |", "  ~" + "/a", "  .")
+        self.assertEqual(self.rules(txt), ["path-is-checkout"])
+
+    def test_block_scalar_as_list_item(self):
+        txt = cache_step("key: fixed", "path:", "  - |", "    .", "  - ~" + "/x")
+        self.assertEqual(self.rules(txt), ["constant-key", "path-is-checkout"])
+
+    def test_expression_split_over_lines_in_restore_keys(self):
+        txt = cache_step("key: ${{ hashFiles('l') }}", "path: p", "restore-keys: |",
+                         "  ${{ runner.os }}-a-${{", "  env.V }}-", "  Linux-")
+        fs = cachelint.analyse("x", txt)
+        self.assertEqual([f.rule for f in fs], ["broad-restore-key"])
+        self.assertIn("'Linux-'", fs[0].msg)
+
+    def test_unclosed_quote_refused(self):
+        self.assertIn("close", self.refused(cache_step('key: "abc', "path: p")))
+
+    def test_plain_line_starting_with_bracket_is_text(self):
+        txt = self.other_steps("      - run: echo a\n          [ -f x ] && echo b\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    # (b) flow values
+    def test_multiline_flow_outside_cache_is_opaque(self):
+        txt = ("on:\n  push:\n    branches: [ a,\n      b ]  # c\n    tags: [ 'x]', \"y\" ]\n"
+               "jobs:\n  b:\n    needs:\n      [\n        a,\n        c\n      ]\n"
+               "    strategy:\n      matrix: { os: [a, b],\n        v: [1,\n 2] }\n"
+               "    steps:\n      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path: p\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_flow_list_item_in_matrix_is_opaque(self):
+        txt = ("jobs:\n  b:\n    strategy:\n      matrix:\n        include:\n          - {os: a, v: 1}\n"
+               "          - { os: b,\n              v: 2 }\n    steps:\n      - run: x\n")
+        self.assertEqual(self.rules(txt), [])
+
+    def test_flow_in_cache_key_restore_keys_path_refused(self):
+        for raw in (["key: [a,", "  b]", "path: p"], ["key: fixed", "path: [a,", " b]"],
+                    ["key: fixed", "path: p", "restore-keys: [ a-b-,", " c-d- ]"],
+                    ["key: fixed", "path: p", "restore-keys:", "  - [a-b-]"], ["key: {a: b}", "path: p"]):
+            self.assertIn("cannot be read", self.refused(cache_step(*raw)), raw)
+
+    def test_flow_hiding_a_cache_step_refused(self):
+        for txt in ("jobs:\n  b: {runs-on: x, steps: [{uses: actions/cache@v4}]}\n",
+                    "jobs:\n  b:\n    steps:\n      - run: x\n    x: [ a,\n      actions/cache ]\n",
+                    "jobs:\n  b:\n    steps:\n      - run: x\n    m: { steps:\n  [] }\n"):
+            self.refused(txt)
+
+    def test_flow_steps_with_jobs_and_flow_step_item_refused(self):
+        for txt in ("jobs:\n  b:\n    steps: [\n      {run: x}\n    ]\n",
+                    "jobs:\n  b:\n    steps:\n      - {uses: actions/cache@v4,\n         with: {key: a}}\n",
+                    "jobs:\n  b:\n    steps:\n      - uses: actions/cache@v4\n        with: {key: a,\n          path: p}\n"):
+            self.refused(txt)
+
+    def test_unclosed_flow_refused(self):
+        self.assertIn("close", self.refused("jobs:\n  b:\n    a: [x,\n    steps:\n      - run: x\n"))
+
+    # (c) anchors, aliases, merges
+    def test_anchor_outside_cache_step_is_skipped(self):
+        txt = ("env: &e\n  A: 1\non: push\njobs:\n  b:\n    runs-on: &r ubuntu\n    steps:\n"
+               "      - &s run: echo\n      - &blk run: |\n          x: y\n"
+               "      - &sc\n        name: n\n      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path: p\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_anchor_on_cache_step_parts_refused(self):
+        for txt in (cache_step("key: &k fixed", "path: p"), cache_step("path: p", "key: &k |", "  fixed"),
+                    "jobs:\n  b:\n    steps:\n      - &c\n        uses: actions/cache@v4\n        with:\n          key: a\n",
+                    "jobs:\n  b:\n    steps:\n      - uses: actions/cache@v4\n        with: &w\n          key: a\n"):
+            self.assertIn("anchor", self.refused(txt), txt)
+
+    def test_anchor_on_cache_key_line_of_step_refused(self):
+        self.refused("jobs:\n  b:\n    steps:\n      - &c uses: actions/cache@v4\n        with:\n          key: a\n")
+
+    def test_alias_value_outside_cache_step_is_skipped(self):
+        txt = ("env: &e\n  A: 1\njobs:\n  b:\n    runs-on: &r ubuntu\n    env: *e\n    steps:\n"
+               "      - run: x\n        env: *e\n        shell: *r\n"
+               "      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path: p\n"
+               "  c:\n    runs-on: *r\n    steps:\n      - run: y\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_merge_in_non_cache_step_env_is_skipped(self):
+        txt = ("x: &e\n  A: 1\njobs:\n  b:\n    steps:\n      - run: x\n        env:\n          <<: *e\n          B: 2\n"
+               "      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path: p\n")
+        self.assertEqual(self.rules(txt), ["constant-key"])
+
+    def test_alias_that_could_reach_a_cache_step_refused(self):
+        base = "x: &w\n  key: fixed\njobs:\n  b:\n    steps:\n"
+        cases = [
+            base + "      - uses: actions/cache@v4\n        with: *w\n",
+            base + "      - uses: actions/cache@v4\n        with:\n          <<: *w\n          path: p\n",
+            base + "      - uses: actions/cache@v4\n        with:\n          <<: [*w, *w]\n",
+            base + "      - uses: actions/cache@v4\n        with:\n          key: *k\n",
+            base + "      - uses: actions/cache@v4\n        with:\n          key: fixed\n          path:\n            - *p\n",
+            base + "      - *step\n",
+            base + "      - <<: *step\n        run: x\n",
+            base + "      - uses: *u\n",
+            "x: &s\n  - run: x\njobs:\n  b:\n    steps: *s\n",
+            "x: &j\n  steps: []\njobs:\n  b: *j\n",
+            "x: &j\n  steps: []\njobs:\n  b:\n    <<: *j\n",
+            "x: &j\n  steps: []\n<<: *j\njobs:\n  b:\n    steps: []\n",
+            "x: &j\n  b: []\njobs: *j\n",
+            "jobs:\n  b:\n    steps:\n      - run: x\n    env:\n      <<: *e\n",
+        ]
+        for txt in cases:
+            self.refused(txt)
+
+    def test_alias_cli_exit_2_and_clean_file_beside_it(self):
+        d = os.environ.get("TMPDIR", ".")
+        a, b = os.path.join(d, "cachelint_al.yml"), os.path.join(d, "cachelint_ok.yml")
+        with open(a, "w") as fh:
+            fh.write("x: &w\n  key: a\njobs:\n  b:\n    steps:\n      - uses: actions/cache@v4\n        with: *w\n")
+        with open(b, "w") as fh:
+            fh.write(cache_step("key: ${{ hashFiles('l') }}", "path: p"))
+        try:
+            rc, out = cli(a, b)
+            self.assertEqual(rc, 2)
+            self.assertIn("could not analyse", out)
+            self.assertIn("2 file(s) read", out)
+        finally:
+            os.remove(a)
+            os.remove(b)
+
+    def test_fixture_anchor_outside_cache(self):
+        self.assertEqual(rules("09_anchor_outside_cache.yml"), ["constant-key"])
 
 
 def cli(*args):
@@ -197,7 +379,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli(os.path.join(FIX, "nope.yml"))[0], 2)
 
     def test_unreadable_wins_over_findings(self):
-        rc, out = cli(os.path.join(FIX, "02_constant_key.yml"), os.path.join(FIX, "09_anchors.yml"))
+        rc, out = cli(os.path.join(FIX, "02_constant_key.yml"), os.path.join(FIX, "10_flow_style.yml"))
         self.assertEqual(rc, 2)
         self.assertIn("could not analyse", out)
         self.assertIn("[constant-key]", out)

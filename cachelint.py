@@ -39,9 +39,14 @@ class Entry(object):
 def strip_comment(s):
     """Remove a trailing ' #...' comment that is outside quotes."""
     quote = None
+    skip = False
     for i, ch in enumerate(s):
-        if quote:
-            if ch == quote:
+        if skip:
+            skip = False
+        elif quote:
+            if ch == "\\" and quote == '"':
+                skip = True
+            elif ch == quote:
                 quote = None
         elif ch in "\"'":
             # a quote opens a quoted scalar only at the start of a token
@@ -52,10 +57,60 @@ def strip_comment(s):
     return s
 
 
-BLOCK_START = re.compile(r"^(?P<pre>(?:- +)*)(?P<key>[^\s#][^:]*?)\s*:\s+[|>][-+0-9]*\s*$")
+BLOCK_START = re.compile(r"^(?P<pre>(?:- +)*)(?P<key>[^\s#][^:]*?)\s*:\s+(?:&[A-Za-z0-9_-]+\s+)?[|>][-+0-9]*\s*$")
+BLOCK_ITEM = re.compile(r"^(?P<pre>(?:- +)+)(?:&[A-Za-z0-9_-]+\s+)?[|>][-+0-9]*\s*$")
+BLOCK_TAIL = re.compile(r"\s+[|>][-+0-9]*\s*$")
+KEY_PREFIX = re.compile(r"""^(?:"[^"]*"|'[^']*'|[^\s'"\[\]{}&*!|>%@`,#-][^:]*?|-[^\s:][^:]*?)\s*:(?:\s+|$)""")
+DASH_PREFIX = re.compile(r"^-(?:\s+|$)")
+ANCHOR_PREFIX = re.compile(r"^&[A-Za-z0-9_-]+(?:\s+|$)")
+MAX_JOIN = 2000  # most physical lines joined into one multi-line quoted scalar or flow value
 
 
 MAX_LINE = 10000  # longer lines are refused: nested "- - - ..." scanning is quadratic
+
+
+def value_start(t):
+    """Index in t where the value of a 'key:' / '- ' prefix begins (0 for a bare line)."""
+    p = 0
+    while True:
+        m = DASH_PREFIX.match(t[p:])
+        if not m:
+            break
+        p += m.end()
+    m = KEY_PREFIX.match(t[p:])
+    if m:
+        p += m.end()
+    m = ANCHOR_PREFIX.match(t[p:])
+    if m:
+        p += m.end()
+    return p
+
+
+def advance(s, i, quote, depth, flow):
+    """Scan s from index i with the given quote/bracket state.
+    Returns (quote, depth, cut); cut is where a comment starts outside quotes, else None."""
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif ch == "#" and (i == 0 or s[i - 1] in " \t"):
+            return quote, depth, i
+        elif flow and ch in "\"'" and (i == 0 or s[i - 1] in " \t:[{,"):
+            quote = ch
+        elif flow and ch in "[{":
+            depth += 1
+        elif flow and ch in "]}":
+            depth -= 1
+        i += 1
+    return quote, depth, None
 
 
 def tokenize(text):
@@ -66,6 +121,7 @@ def tokenize(text):
     entries = []
     docs = 0
     seen_content = False
+    prev_open = False  # previous entry was 'key:' or '-' with nothing after it
     i = 0
     n = len(lines)
     while i < n:
@@ -87,8 +143,9 @@ def tokenize(text):
             continue
         seen_content = True
         m = BLOCK_START.match(t)
-        if m:
-            keycol = indent + len(m.group("pre"))
+        mi = BLOCK_ITEM.match(t) if not m else None
+        if m or mi:
+            keycol = indent + len(m.group("pre")) if m else indent + len(mi.group("pre").rstrip()) - 1
             parts = []
             while i < n:
                 nxt = lines[i].rstrip("\r")
@@ -103,18 +160,51 @@ def tokenize(text):
                 i += 1
             while parts and parts[-1] == "":
                 parts.pop()
-            entries.append(Entry(indent, re.sub(r"\s*:\s+[|>][-+0-9]*\s*$", ":", t),
-                                 no, "\n".join(parts)))
+            entries.append(Entry(indent, BLOCK_TAIL.sub("", t), no, "\n".join(parts)))
+            prev_open = False
             continue
+        vs = value_start(t)
+        c = t[vs:vs + 1]
+        # a multi-line quoted scalar or flow value; a lone line (no key or dash before it)
+        # is joined only right after a 'key:' or '-' that has no value of its own
+        if c and c in "\"'[{" and (vs > 0 or prev_open):
+            if c in "\"'":
+                q, d, _ = advance(t, vs + 1, c, 0, False)
+                flow = False
+            else:
+                q, d, _ = advance(t, vs, None, 0, True)
+                flow = True
+            joined = 0
+            while q or d > 0:
+                if i >= n or joined >= MAX_JOIN:
+                    raise Unsupported(no, "quoted or flow value that does not close")
+                cont = lines[i].rstrip("\r")
+                i += 1
+                joined += 1
+                q, d, cut = advance(cont, 0, q, d, flow)
+                if cut is not None:
+                    cont = cont[:cut]
+                if cont.strip():
+                    t = t + " " + cont.strip()
         entries.append(Entry(indent, t, no))
+        prev_open = t.endswith(":") or t == "-"
     return entries
 
 
 # ------------------------------------------------------------------- parser
 
 KEY_RE = re.compile(r"""^(?P<k>"[^"]*"|'[^']*'|[^\s'"\[\]{}&*!|>%@`,#-][^:]*?|-[^\s:][^:]*?)\s*:(?:\s+(?P<v>.*))?$""")
-ANCHOR_RE = re.compile(r"^[&*][A-Za-z0-9_-]+(\s|$)")
+ANCHOR_DEF = re.compile(r"^&[A-Za-z0-9_-]+(?:\s+|$)")
 FLOW_KEYS = ("steps", "with", "jobs")
+FLOW_HIDES_STEPS = re.compile(r"actions/cache|\bsteps[\"']?\s*:|\bjobs[\"']?\s*:", re.I)
+
+
+class Flow(str):
+    """Text of an inline [ ] or { } value, kept opaque. Refused if a cache step needs it."""
+
+
+class Alias(str):
+    """An unquoted value that starts with '*' (an alias, or a glob). Opaque; see hazards()."""
 
 
 def unquote(s):
@@ -124,19 +214,11 @@ def unquote(s):
     return s
 
 
-def check_scalar(s, no, key=None):
-    if s.startswith(("'", '"')):
-        return
-    if ANCHOR_RE.match(s):
-        raise Unsupported(no, "anchor or alias (%s)" % s.split()[0])
-    if key in FLOW_KEYS and s[:1] in "{[":
-        raise Unsupported(no, "flow style (inline { } or [ ]) for '%s'" % key)
-
-
 class Parser(object):
     def __init__(self, entries):
         self.e = entries
         self.n = len(entries)
+        self.anchor_lines = set()
 
     def parse(self):
         if not self.e:
@@ -149,6 +231,14 @@ class Parser(object):
     def is_dash(self, ent):
         return ent.text == "-" or ent.text.startswith("- ")
 
+    def strip_anchor(self, s, no):
+        """Drop a leading '&name' marker (recorded by line); return the rest."""
+        m = ANCHOR_DEF.match(s)
+        if m:
+            self.anchor_lines.add(no)
+            return s[m.end():].strip()
+        return s
+
     def node(self, i, indent):
         ent = self.e[i]
         if self.is_dash(ent):
@@ -159,29 +249,40 @@ class Parser(object):
         out = []
         while i < self.n and self.e[i].indent == indent and self.is_dash(self.e[i]):
             ent = self.e[i]
-            rest = ent.text[1:].lstrip()
+            rest = self.strip_anchor(ent.text[1:].lstrip(), ent.no)
             offset = len(ent.text) - len(rest)
             if not rest:
-                if i + 1 < self.n and self.e[i + 1].indent > indent:
+                if ent.block is not None:
+                    val, i = ent.block, i + 1
+                elif i + 1 < self.n and self.e[i + 1].indent > indent:
                     val, i = self.node(i + 1, self.e[i + 1].indent)
                 else:
                     val, i = "", i + 1
                 out.append((val, ent.no))
                 continue
-            if rest[0] == "{":
-                raise Unsupported(ent.no, "flow style mapping in a list item")
-            check_scalar(rest, ent.no)
-            if KEY_RE.match(rest) and not rest.startswith(("'", '"')) or \
-                    (rest[0] in "\"'" and KEY_RE.match(rest)):
+            if KEY_RE.match(rest):
                 self.e[i] = Entry(indent + offset, rest, ent.no, ent.block)
                 val, i = self.map(i, indent + offset)
             elif rest[0] == "-" and (rest == "-" or rest.startswith("- ")):
                 self.e[i] = Entry(indent + offset, rest, ent.no, ent.block)
                 val, i = self.seq(i, indent + offset)
             else:
-                val, i = self.plain(rest, ent.no, i + 1, indent)
+                val, i = self.scalar(rest, ent.no, None, i + 1, indent)
             out.append((val, ent.no))
         return out, i
+
+    def scalar(self, text, no, key, i, indent):
+        """A value on one line (plus continuation lines for plain text)."""
+        if text.startswith("*"):
+            return Alias(text), i
+        if text[:1] in ("{", "["):
+            if key in FLOW_KEYS:
+                raise Unsupported(no, "flow style (inline { } or [ ]) for '%s'" % key)
+            if FLOW_HIDES_STEPS.search(text):
+                raise Unsupported(no, "flow style value that mentions actions/cache, steps or jobs")
+            val, i = self.plain(text, no, i, indent)
+            return Flow(val), i
+        return self.plain(text, no, i, indent)
 
     def plain(self, text, no, i, indent):
         """A scalar, plus continuation lines indented deeper than its parent."""
@@ -196,24 +297,29 @@ class Parser(object):
         out = {}
         while i < self.n and self.e[i].indent == indent and not self.is_dash(self.e[i]):
             ent = self.e[i]
-            if ent.text.startswith("<<"):
-                raise Unsupported(ent.no, "merge key '<<'")
             m = KEY_RE.match(ent.text)
             if not m:
                 raise Unsupported(ent.no, "line is not 'key: value'")
             key = unquote(m.group("k"))
-            v = m.group("v")
+            if key == "<<" and "<<" in out:
+                key = "<<%d" % ent.no
+            v = self.strip_anchor((m.group("v") or "").strip(), ent.no)
             if ent.block is not None:
                 out[key] = (ent.block, ent.no)
                 i += 1
-            elif v is not None and v.strip():
-                check_scalar(v.strip(), ent.no, key)
-                val, i = self.plain(v.strip(), ent.no, i + 1, indent)
+            elif v:
+                val, i = self.scalar(v, ent.no, key, i + 1, indent)
                 out[key] = (val, ent.no)
             else:
                 nxt = self.e[i + 1] if i + 1 < self.n else None
                 if nxt is not None and nxt.indent > indent:
-                    val, i = self.node(i + 1, nxt.indent)
+                    if self.is_dash(nxt) or KEY_RE.match(nxt.text):
+                        val, i = self.node(i + 1, nxt.indent)
+                    elif nxt.text[0] in "&!":
+                        raise Unsupported(nxt.no, "anchor or tag on its own continuation line")
+                    else:
+                        # a plain or quoted scalar that starts on the line after its key
+                        val, i = self.scalar(nxt.text, nxt.no, key, i + 2, indent)
                 elif nxt is not None and nxt.indent == indent and self.is_dash(nxt):
                     val, i = self.seq(i + 1, indent)
                 else:
@@ -242,6 +348,9 @@ def sval(m, key, lines_ok=False):
     v = m.get(key)
     if v is None:
         return None, None
+    opaque = (Flow, Alias)
+    if isinstance(v[0], opaque) or (isinstance(v[0], list) and any(isinstance(x, opaque) for x, _ in v[0])):
+        raise Unsupported(v[1], "'%s' is an inline [ ] / { } value or an alias, which cannot be read" % key)
     if isinstance(v[0], str):
         return v[0], v[1]
     if lines_ok and isinstance(v[0], list) and all(isinstance(x, str) for x, _ in v[0]):
@@ -251,6 +360,11 @@ def sval(m, key, lines_ok=False):
 
 def hash_in_expr(s):
     return any(re.search(r"hashFiles\(", e, re.I) for e in re.findall(r"\$\{\{.*?\}\}", s, re.S))
+
+
+def join_exprs(s):
+    """Fold line breaks inside each ${{ }} so a multi-line expression stays on one line."""
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: squash(m.group(0)), s, flags=re.S)
 
 
 def squash(s):
@@ -311,7 +425,7 @@ def lint_steps(path, steps, job, findings, saved_keys):
                                         "include hashFiles('LOCKFILE') so the cache changes when dependencies change"))
         rk, rkno = sval(w, "restore-keys", True)
         if rk is not None and sub != "save":
-            for line in rk.split("\n"):
+            for line in join_exprs(rk).split("\n"):
                 line = squash(line)
                 if line and len(segments(line)) <= 1:
                     findings.append(Finding(path, rkno, "broad-restore-key",
@@ -319,7 +433,7 @@ def lint_steps(path, steps, job, findings, saved_keys):
                                             "lengthen it to at least two segments, e.g. ${{ runner.os }}-NAME-"))
         cp, cpno = sval(w, "path", True)
         if cp is not None:
-            for line in cp.split("\n"):
+            for line in join_exprs(cp).split("\n"):
                 line = line.strip()
                 if not line or line.startswith("!"):
                     continue
@@ -335,6 +449,81 @@ def lint_steps(path, steps, job, findings, saved_keys):
                 "add an actions/cache/save step with the same key, or use actions/cache, or ignore this if another workflow saves it")))
         if sub == "save" and key is not None:
             saved_keys.add(squash(key))
+
+
+def span(node, no):
+    """Lowest and highest source line in a parsed subtree."""
+    lo = hi = no
+    stack = [node]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            items = list(x.values())
+        elif isinstance(x, list):
+            items = x
+        else:
+            continue
+        for v, n in items:
+            lo, hi = min(lo, n), max(hi, n)
+            stack.append(v)
+    return lo, hi
+
+
+def contains_alias(node):
+    if isinstance(node, Alias):
+        return True
+    if isinstance(node, dict):
+        return any(k.startswith("<<") or contains_alias(v) for k, (v, _) in node.items())
+    if isinstance(node, list):
+        return any(contains_alias(v) for v, _ in node)
+    return False
+
+
+def hazards(tree, anchor_lines):
+    """Refuse (Unsupported) what could hide or alter a cache step: aliases and merge keys
+    near steps/jobs or inside a cache step, anchors on a cache step. Anchors and aliases
+    elsewhere are skipped."""
+    def visit(node, key, kind, in_step, no):
+        if isinstance(node, Alias):
+            if kind in ("step", "job") or key in ("steps", "jobs", "runs"):
+                raise Unsupported(no, "alias for a step, a job or a step list")
+            return
+        if isinstance(node, Flow):
+            if kind == "step":
+                raise Unsupported(no, "inline [ ] / { } value used as a step")
+            return
+        if isinstance(node, dict):
+            cache = False
+            if kind == "step":
+                u = node.get("uses")
+                if u and isinstance(u[0], Alias):
+                    raise Unsupported(u[1], "alias used as 'uses'")
+                cache = bool(u and isinstance(u[0], str) and CACHE_RE.match(u[0].strip()))
+                if cache:
+                    lo, hi = span(node, no)
+                    if contains_alias(node):
+                        raise Unsupported(no, "alias or merge key inside an actions/cache step")
+                    hit = [a for a in anchor_lines if lo <= a <= hi]
+                    if hit:
+                        raise Unsupported(min(hit), "anchor inside an actions/cache step")
+                    return
+            for k, (v, n) in node.items():
+                if k.startswith("<<") and not in_step:
+                    raise Unsupported(n, "merge key '<<' outside a step that is not a cache step")
+                if k == "jobs" and isinstance(v, dict):
+                    ck = "jobs"
+                elif kind == "jobs":
+                    ck = "job"
+                elif k == "steps" and isinstance(v, list):
+                    ck = "steps"
+                else:
+                    ck = "other"
+                visit(v, k, ck, in_step or kind == "step", n)
+        elif isinstance(node, list):
+            for v, n in node:
+                visit(v, key, "step" if kind == "steps" else "other", in_step, n)
+
+    visit(tree, None, "top", False, 1)
 
 
 def walk(node, job, path, findings, saved_keys):
@@ -362,7 +551,9 @@ def has_jobs(node):
 
 def analyse(path, text):
     """Return the list of Findings for one file; raise Unsupported if unreadable."""
-    tree = Parser(tokenize(text)).parse()
+    parser = Parser(tokenize(text))
+    tree = parser.parse()
+    hazards(tree, parser.anchor_lines)
     raw = []
     saved = set()
     if not has_jobs(tree):
